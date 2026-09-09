@@ -2,8 +2,8 @@
 
 import { useEffect } from "react";
 
-// Old shared links may still use the previous section id.
-const HASH_ALIASES: Record<string, string> = { work: "frames" };
+// Old shared links may still point at removed or renamed sections.
+const HASH_ALIASES: Record<string, string> = { work: "frames", timeline: "frames" };
 
 export function SectionHashSync({ ids }: { ids: string[] }) {
   useEffect(() => {
@@ -12,25 +12,10 @@ export function SectionHashSync({ ids }: { ids: string[] }) {
       .filter((section): section is HTMLElement => section !== null);
     if (sections.length === 0) return;
 
-    // The browser anchor-jumps before the pinned timeline inserts its scroll
-    // spacer, which pushes later sections down. Re-anchor once layout settles,
-    // unless the user has already started scrolling on their own.
     const rawHash = window.location.hash.slice(1);
-    const initialHash = HASH_ALIASES[rawHash] ?? rawHash;
-    let reanchorTimer: number | null = null;
-    const cancelReanchor = () => {
-      if (reanchorTimer !== null) {
-        window.clearTimeout(reanchorTimer);
-        reanchorTimer = null;
-      }
-    };
-    if (initialHash && ids.includes(initialHash)) {
-      reanchorTimer = window.setTimeout(() => {
-        reanchorTimer = null;
-        document.getElementById(initialHash)?.scrollIntoView({ behavior: "auto" });
-      }, 400);
-      window.addEventListener("wheel", cancelReanchor, { once: true, passive: true });
-      window.addEventListener("touchstart", cancelReanchor, { once: true, passive: true });
+    const aliasedHash = HASH_ALIASES[rawHash];
+    if (aliasedHash && ids.includes(aliasedHash)) {
+      document.getElementById(aliasedHash)?.scrollIntoView({ behavior: "auto" });
     }
 
     let currentHash = window.location.hash.slice(1) || null;
@@ -63,9 +48,6 @@ export function SectionHashSync({ ids }: { ids: string[] }) {
     requestSync();
     return () => {
       window.removeEventListener("scroll", requestSync);
-      window.removeEventListener("wheel", cancelReanchor);
-      window.removeEventListener("touchstart", cancelReanchor);
-      cancelReanchor();
       if (frame !== null) window.cancelAnimationFrame(frame);
     };
   }, [ids]);

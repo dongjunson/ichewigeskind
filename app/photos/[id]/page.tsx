@@ -5,7 +5,6 @@ import { Footer } from "@/components/footer";
 import { Gallery } from "@/components/gallery";
 import { Hero } from "@/components/hero";
 import { Marquee } from "@/components/marquee";
-import { PhotoJourney } from "@/components/photo-journey";
 import { SectionHashSync } from "@/components/section-hash";
 import { getGalleryImageById, getInitialGalleryPage } from "@/lib/gallery";
 
@@ -100,14 +99,13 @@ export default async function PhotoPage({ params }: PhotoPageProps) {
   return (
     <main>
       <Hero initialSrc={heroSrc} />
-      <PhotoJourney items={images} />
       <Marquee />
       <Gallery
         initialItems={images}
         initialNextPageToken={nextPageToken}
         initialSelectedImage={initialSelectedImage}
       />
-      <SectionHashSync ids={["timeline", "frames"]} />
+      <SectionHashSync ids={["frames"]} />
       <Footer />
     </main>
   );
