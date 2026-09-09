@@ -81,7 +81,42 @@ html {
   animation-play-state: paused;
 }
 
-/* Film grain overlay */
+/* Masonry gallery — tiles are absolutely positioned by GSAP and stay hidden
+   until the grid has measured itself and the tile scrolls into view. */
+.masonry-grid {
+  position: relative;
+  width: 100%;
+}
+
+.masonry-tile {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+/* Archive tiles rest in monochrome; only the tile under the cursor shows its
+   colour. Pure CSS so hovering never re-renders the grid. Touch devices have
+   no hover, so they keep the colour photos. */
+@media (hover: hover) and (pointer: fine) {
+  .gallery-card__image {
+    filter: grayscale(1);
+    transform: scale(1);
+    transition:
+      opacity 0.5s ease-out,
+      filter 0.45s ease,
+      transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .gallery-card:hover .gallery-card__image,
+  .gallery-card:focus-visible .gallery-card__image {
+    filter: grayscale(0);
+    transform: scale(1.04);
+  }
+}
+
+/* Film grain overlay
 .film-grain::after {
   content: "";
   position: absolute;

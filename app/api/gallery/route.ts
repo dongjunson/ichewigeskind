@@ -1,6 +1,7 @@
 import { google } from "googleapis";
 import { type NextRequest, NextResponse } from "next/server";
 import { recordDriveUsage } from "@/lib/drive-monitor";
+import { type DriveImageMetadata, getImageAspectRatio } from "@/lib/gallery";
 
 const SUPPORTED_IMAGE_TYPES = [
   "image/jpeg",
@@ -10,7 +11,7 @@ const SUPPORTED_IMAGE_TYPES = [
   "image/heic",
   "image/heif",
 ];
-const DRIVE_PAGE_SIZE = 30;
+const DRIVE_PAGE_SIZE = 60;
 const GALLERY_REVALIDATE_SECONDS = 60;
 
 interface DriveFile {
@@ -20,6 +21,7 @@ interface DriveFile {
   createdTime?: string;
   thumbnailLink?: string;
   webContentLink?: string;
+  imageMediaMetadata?: DriveImageMetadata;
 }
 
 interface DriveListPage {
@@ -50,7 +52,8 @@ async function fetchWithServiceAccount(
   const q = `'${folderId}' in parents and (${mimeQuery}) and trashed=false`;
   const res = await drive.files.list({
     q,
-    fields: "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink,webContentLink)",
+    fields:
+      "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink,webContentLink,imageMediaMetadata(width,height,rotation))",
     orderBy: "createdTime desc",
     pageSize: DRIVE_PAGE_SIZE,
     pageToken,
@@ -84,7 +87,8 @@ async function fetchWithApiKey(
   const params = new URLSearchParams({
     q,
     key: apiKey,
-    fields: "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink,webContentLink)",
+    fields:
+      "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink,webContentLink,imageMediaMetadata(width,height,rotation))",
     orderBy: "createdTime desc",
     pageSize: String(DRIVE_PAGE_SIZE),
     supportsAllDrives: "true",
@@ -172,6 +176,7 @@ export async function GET(request: NextRequest) {
       alt: file.name.replace(/\.[^/.]+$/, ""),
       title: file.name.replace(/\.[^/.]+$/, ""),
       createdTime: file.createdTime,
+      aspectRatio: getImageAspectRatio(file.imageMediaMetadata),
     }));
 
     return NextResponse.json({

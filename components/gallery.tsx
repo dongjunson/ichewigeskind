@@ -3,7 +3,8 @@
 import gsap from "gsap";
 import { Check, ChevronLeft, ChevronRight, Copy, X } from "lucide-react";
 import Image from "next/image";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { MasonryGrid } from "@/components/masonry-grid";
 
 interface GalleryItem {
   id: string;
@@ -12,6 +13,7 @@ interface GalleryItem {
   alt: string;
   title: string;
   createdTime?: string;
+  aspectRatio?: number;
 }
 
 interface GalleryResponse {
@@ -21,18 +23,41 @@ interface GalleryResponse {
 }
 
 const GRID_COLS = "grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6";
+const MASONRY_GUTTER = 6;
 const LOADING_PLACEHOLDERS = Array.from(
   { length: 12 },
   (_, index) => `loading-placeholder-${index}`
 );
 const LOADING_DOTS = [0, 1, 2];
-const HOVER_EFFECT_RANGE = 31;
+// Drive thumbnails accept `=s{N}` for the longest side. Request the smallest
+// size that still covers the tile at the device pixel ratio.
+const THUMB_SIZES = [200, 320, 480, 640];
+const MAX_THUMB_SIZE = 640;
+const EAGER_THUMB_SIZE = 480;
+
+function pickThumbSize(longestSidePx: number) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const needed = longestSidePx * dpr;
+  return THUMB_SIZES.find((size) => size >= needed) ?? MAX_THUMB_SIZE;
+}
+
+function withThumbSize(src: string, size: number) {
+  return src.replace(/=s\d+$/, `=s${size}`);
+}
 
 function mergeGalleryItems(prev: GalleryItem[], incoming: GalleryItem[]) {
   if (incoming.length === 0) return prev;
   const existingIds = new Set(prev.map((item) => item.id));
   const filtered = incoming.filter((item) => !existingIds.has(item.id));
   return filtered.length > 0 ? [...prev, ...filtered] : prev;
+}
+
+// Drive omits dimensions for some files; once the thumbnail loads we know the
+// real ratio and can let the masonry reflow. Small drifts are ignored.
+function shouldUpdateAspectRatio(current: number | undefined, measured: number) {
+  if (!Number.isFinite(measured) || measured <= 0) return false;
+  if (!current) return true;
+  return Math.abs(current - measured) / current > 0.02;
 }
 
 function getInitialViewerIndex(items: GalleryItem[], selectedImageId?: string | null) {
@@ -104,53 +129,71 @@ function LoadingDots({ variant = "dark" }: { variant?: "dark" | "light" }) {
 function GalleryCard({
   item,
   onClick,
-  onHoverEnd,
-  onHoverStart,
-  isDimmed = false,
-  isHovered = false,
-  priority = false,
+  onMeasure,
+  tileSize,
+  eager = false,
 }: {
   item: GalleryItem;
   onClick: () => void;
-  onHoverEnd: () => void;
-  onHoverStart: () => void;
-  isDimmed?: boolean;
-  isHovered?: boolean;
-  priority?: boolean;
+  onMeasure?: (aspectRatio: number) => void;
+  /** Longest side of the tile in CSS px, once the masonry has measured it. */
+  tileSize?: number;
+  /** Render the image in the server HTML instead of waiting for the viewport gate. */
+  eager?: boolean;
 }) {
   const [imageLoaded, setImageLoaded] = useState(false);
-  const [imageSrc, setImageSrc] = useState(item.thumbnailSrc ?? item.src ?? "/placeholder.svg");
-  const [hoverEnabled, setHoverEnabled] = useState(false);
+  const [useFallback, setUseFallback] = useState(!item.thumbnailSrc);
+  // 0 means "not measured yet"; eager tiles start at a mid size so the SSR
+  // markup already carries a src, and every tile only ever upgrades.
+  const [thumbSize, setThumbSize] = useState(eager ? EAGER_THUMB_SIZE : 0);
+  const [nearViewport, setNearViewport] = useState(eager);
   const cardRef = useRef<HTMLButtonElement | null>(null);
   const createdDate = formatDriveDate(item.createdTime);
   const fallbackSrc = item.src ?? "/placeholder.svg";
+  const imageSrc =
+    useFallback || !item.thumbnailSrc
+      ? fallbackSrc
+      : withThumbSize(item.thumbnailSrc, thumbSize || EAGER_THUMB_SIZE);
+  // Tiles overlap at the top-left before the masonry positions them, which
+  // would make the browser eagerly fetch every lazy image. Only start loading
+  // once the positioned tile is actually approaching the viewport.
+  const shouldLoad = nearViewport && (eager || thumbSize > 0);
 
   useEffect(() => {
     const card = cardRef.current;
-    if (!card) return;
+    if (!card || nearViewport) return;
 
     const observer = new IntersectionObserver(
       ([entry]) => {
-        setHoverEnabled(entry.isIntersecting);
+        if (entry.isIntersecting) setNearViewport(true);
       },
-      {
-        rootMargin: "900px 0px",
-        threshold: 0,
-      }
+      { rootMargin: "900px 0px", threshold: 0 }
     );
 
     observer.observe(card);
     return () => observer.disconnect();
-  }, []);
+  }, [nearViewport]);
+
+  useEffect(() => {
+    if (!tileSize) return;
+    const wanted = pickThumbSize(tileSize);
+    setThumbSize((current) => (wanted > current ? wanted : current));
+  }, [tileSize]);
 
   const markImageLoaded = () => setImageLoaded(true);
+  const reportMeasure = (node: HTMLImageElement) => {
+    if (node.naturalWidth > 0 && node.naturalHeight > 0) {
+      onMeasure?.(node.naturalWidth / node.naturalHeight);
+    }
+  };
 
   const syncImageElement = (node: HTMLImageElement | null) => {
     if (!node?.complete) return;
     if (node.naturalWidth > 0) {
       markImageLoaded();
+      reportMeasure(node);
     } else if (imageSrc !== fallbackSrc) {
-      setImageSrc(fallbackSrc);
+      setUseFallback(true);
     } else {
       markImageLoaded();
     }
@@ -159,35 +202,20 @@ function GalleryCard({
   const handleImageError = () => {
     if (imageSrc !== fallbackSrc) {
       setImageLoaded(false);
-      setImageSrc(fallbackSrc);
+      setUseFallback(true);
       return;
     }
     markImageLoaded();
   };
-
-  const imageTransitionClass = hoverEnabled
-    ? isHovered
-      ? "duration-[350ms] ease-[cubic-bezier(0.16,1,0.3,1)] transition-[opacity,transform,filter] group-hover:scale-105"
-      : "duration-[600ms] ease-[cubic-bezier(0.22,1,0.36,1)] transition-[opacity,filter]"
-    : "duration-500 ease-out transition-opacity";
-  const imageFilterClass = isDimmed ? "grayscale brightness-[0.72]" : "grayscale-0 brightness-100";
 
   return (
     <button
       ref={cardRef}
       type="button"
       onClick={onClick}
-      onBlur={onHoverEnd}
-      onFocus={onHoverStart}
-      onPointerEnter={(event) => {
-        if (event.pointerType === "mouse") onHoverStart();
-      }}
-      onPointerLeave={(event) => {
-        if (event.pointerType === "mouse") onHoverEnd();
-      }}
-      className={`gallery-card w-full text-left ${hoverEnabled ? "group is-hover-enabled" : ""}`}
+      className="gallery-card block h-full w-full text-left"
     >
-      <div className="relative aspect-square overflow-hidden bg-secondary">
+      <div className="relative h-full w-full overflow-hidden bg-secondary">
         <div
           className={`absolute inset-0 z-20 flex items-center justify-center bg-secondary transition-opacity duration-300 ${
             imageLoaded ? "opacity-0 pointer-events-none" : "opacity-100"
@@ -195,29 +223,55 @@ function GalleryCard({
         >
           <LoadingDots />
         </div>
-        <Image
-          ref={syncImageElement}
-          src={imageSrc}
-          alt={item.alt}
-          fill
-          unoptimized
-          priority={priority}
-          fetchPriority={priority ? "high" : "auto"}
-          className={`gallery-card__image object-cover ${imageTransitionClass} ${imageFilterClass} ${
-            imageLoaded ? "opacity-100 z-10" : "opacity-0 z-0"
-          }`}
-          sizes="(max-width: 640px) 33vw, (max-width: 768px) 25vw, (max-width: 1024px) 20vw, 16vw"
-          onLoad={markImageLoaded}
-          onError={handleImageError}
-        />
+        {shouldLoad && (
+          <Image
+            ref={syncImageElement}
+            src={imageSrc}
+            alt={item.alt}
+            fill
+            unoptimized
+            // Always lazy: React 19 auto-preloads eager images and Next emits
+            // those as `Link` headers, which cannot carry a referrer policy.
+            // Drive answers hotlinks that include a Referer with 429.
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            className={`gallery-card__image object-cover transition-opacity duration-500 ease-out ${
+              imageLoaded ? "opacity-100 z-10" : "opacity-0 z-0"
+            }`}
+            sizes="(max-width: 640px) 33vw, (max-width: 768px) 25vw, (max-width: 1024px) 16vw, 12vw"
+            onLoad={(event) => {
+              markImageLoaded();
+              reportMeasure(event.currentTarget);
+            }}
+            onError={handleImageError}
+          />
+        )}
         {createdDate && (
-          <span className="pointer-events-none absolute right-2 bottom-2 z-30 inline-flex h-5 min-w-[4.5rem] items-center justify-center rounded-sm border border-white/25 bg-black/75 px-1.5 font-date text-[10px] font-medium leading-none text-white shadow-sm backdrop-blur-sm">
+          <span className="gallery-card__date pointer-events-none absolute right-2 bottom-2 z-30 inline-flex h-5 min-w-[4.5rem] items-center justify-center rounded-sm border border-white/25 bg-black/75 px-1.5 font-date text-[10px] font-medium leading-none text-white shadow-sm backdrop-blur-sm">
             {createdDate}
           </span>
         )}
       </div>
     </button>
   );
+}
+
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 4;
+const DOUBLE_TAP_ZOOM = 2.5;
+const WHEEL_ZOOM_SENSITIVITY = 0.002;
+const SWIPE_THRESHOLD = 48;
+
+interface ZoomState {
+  scale: number;
+  x: number;
+  y: number;
+}
+
+const ZOOM_RESET: ZoomState = { scale: 1, x: 0, y: 0 };
+
+function clampNumber(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
 }
 
 function ImageViewer({
@@ -236,9 +290,72 @@ function ImageViewer({
   const [loadedImageId, setLoadedImageId] = useState<string | null>(null);
   const [failedImageId, setFailedImageId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [zoom, setZoom] = useState<ZoomState>(ZOOM_RESET);
+  const [animateZoom, setAnimateZoom] = useState(true);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const zoomRef = useRef<ZoomState>(ZOOM_RESET);
+  zoomRef.current = zoom;
+  // Displayed image size at scale 1, used to keep the photo from being panned
+  // out of view.
+  const imageBoxRef = useRef({ width: 0, height: 0 });
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const gestureRef = useRef<{
+    pointerType: string;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
+    pinchStartDistance: number | null;
+    pinchStartScale: number;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
   const item = items[currentIndex];
+  const itemId = item?.id;
+
+  const clampPan = useCallback((next: ZoomState): ZoomState => {
+    const overlay = overlayRef.current;
+    const viewportWidth = overlay?.clientWidth ?? window.innerWidth;
+    const viewportHeight = overlay?.clientHeight ?? window.innerHeight;
+    const { width, height } = imageBoxRef.current;
+    const maxX = Math.max(0, (width * next.scale - viewportWidth) / 2);
+    const maxY = Math.max(0, (height * next.scale - viewportHeight) / 2);
+    return {
+      scale: next.scale,
+      x: clampNumber(next.x, -maxX, maxX),
+      y: clampNumber(next.y, -maxY, maxY),
+    };
+  }, []);
+
+  // Zoom so that the point under the cursor stays put.
+  const zoomAt = useCallback(
+    (nextScale: number, clientX: number, clientY: number, animate: boolean) => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      const current = zoomRef.current;
+      const scale = clampNumber(nextScale, MIN_ZOOM, MAX_ZOOM);
+      const rect = overlay.getBoundingClientRect();
+      const px = clientX - (rect.left + rect.width / 2);
+      const py = clientY - (rect.top + rect.height / 2);
+      const ratio = scale / current.scale;
+      const next = clampPan({
+        scale,
+        x: px - (px - current.x) * ratio,
+        y: py - (py - current.y) * ratio,
+      });
+      zoomRef.current = next;
+      setAnimateZoom(animate);
+      setZoom(next);
+    },
+    [clampPan]
+  );
+
+  const resetZoom = useCallback((animate = true) => {
+    zoomRef.current = ZOOM_RESET;
+    setAnimateZoom(animate);
+    setZoom(ZOOM_RESET);
+  }, []);
 
   useEffect(() => {
     if (!item) return;
@@ -246,6 +363,13 @@ function ImageViewer({
       if (e.key === "Escape") onClose();
       if (e.key === "ArrowLeft") onPrev();
       if (e.key === "ArrowRight") onNext();
+      if (e.key === "+" || e.key === "=") {
+        zoomAt(zoomRef.current.scale * 1.25, window.innerWidth / 2, window.innerHeight / 2, true);
+      }
+      if (e.key === "-") {
+        zoomAt(zoomRef.current.scale / 1.25, window.innerWidth / 2, window.innerHeight / 2, true);
+      }
+      if (e.key === "0") resetZoom();
     };
     window.addEventListener("keydown", handleKeyDown);
     document.body.style.overflow = "hidden";
@@ -253,7 +377,31 @@ function ImageViewer({
       window.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = "";
     };
-  }, [item, onClose, onPrev, onNext]);
+  }, [item, onClose, onPrev, onNext, zoomAt, resetZoom]);
+
+  // Wheel and trackpad pinch zoom. Registered manually so it can be
+  // non-passive and stop the browser from zooming the page itself.
+  useEffect(() => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+      const factor = Math.exp(-delta * WHEEL_ZOOM_SENSITIVITY * (e.ctrlKey ? 2 : 1));
+      zoomAt(zoomRef.current.scale * factor, e.clientX, e.clientY, false);
+    };
+    overlay.addEventListener("wheel", handleWheel, { passive: false });
+    return () => overlay.removeEventListener("wheel", handleWheel);
+  }, [zoomAt]);
+
+  // Every photo starts at its natural fit.
+  useEffect(() => {
+    if (!itemId) return;
+    zoomRef.current = ZOOM_RESET;
+    setZoom(ZOOM_RESET);
+    setAnimateZoom(false);
+    imageBoxRef.current = { width: 0, height: 0 };
+  }, [itemId]);
 
   useEffect(() => {
     if (!copied) return;
@@ -265,8 +413,14 @@ function ImageViewer({
   const imageError = failedImageId === item.id;
   const imageLoading = loadedImageId !== item.id && !imageError;
   const hasMultipleItems = items.length > 1;
+  const isZoomed = zoom.scale > 1.001;
+
+  const measureImage = (node: HTMLImageElement) => {
+    imageBoxRef.current = { width: node.offsetWidth, height: node.offsetHeight };
+  };
 
   const markImageLoaded = () => {
+    if (imageRef.current) measureImage(imageRef.current);
     setFailedImageId(null);
     setLoadedImageId(item.id);
   };
@@ -303,44 +457,143 @@ function ImageViewer({
     setCopied(true);
   };
 
-  const handleTouchEnd = (x: number, y: number) => {
-    const start = touchStartRef.current;
-    touchStartRef.current = null;
-    if (!start || !hasMultipleItems) return;
+  const isControl = (target: EventTarget | null) =>
+    target instanceof Element && target.closest("button") !== null;
 
-    const deltaX = x - start.x;
-    const deltaY = y - start.y;
-    const isHorizontalSwipe = Math.abs(deltaX) > 48 && Math.abs(deltaX) > Math.abs(deltaY) * 1.4;
+  const pinchDistance = () => {
+    const [a, b] = Array.from(pointersRef.current.values());
+    if (!a || !b) return null;
+    return Math.hypot(b.x - a.x, b.y - a.y);
+  };
 
-    if (!isHorizontalSwipe) return;
-    if (deltaX > 0) {
-      onPrev();
-    } else {
-      onNext();
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isControl(e.target)) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 1) {
+      gestureRef.current = {
+        pointerType: e.pointerType,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        moved: false,
+        pinchStartDistance: null,
+        pinchStartScale: zoomRef.current.scale,
+      };
+    } else if (pointersRef.current.size === 2 && gestureRef.current) {
+      gestureRef.current.pinchStartDistance = pinchDistance();
+      gestureRef.current.pinchStartScale = zoomRef.current.scale;
     }
   };
 
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    if (!gesture || !pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size >= 2 && gesture.pinchStartDistance) {
+      const distance = pinchDistance();
+      if (!distance) return;
+      const [a, b] = Array.from(pointersRef.current.values());
+      const scale = gesture.pinchStartScale * (distance / gesture.pinchStartDistance);
+      zoomAt(scale, (a.x + b.x) / 2, (a.y + b.y) / 2, false);
+      gesture.moved = true;
+      return;
+    }
+
+    const dx = e.clientX - gesture.lastX;
+    const dy = e.clientY - gesture.lastY;
+    gesture.lastX = e.clientX;
+    gesture.lastY = e.clientY;
+    if (Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) > 4) {
+      gesture.moved = true;
+    }
+    if (zoomRef.current.scale <= 1) return;
+
+    const next = clampPan({
+      scale: zoomRef.current.scale,
+      x: zoomRef.current.x + dx,
+      y: zoomRef.current.y + dy,
+    });
+    zoomRef.current = next;
+    setAnimateZoom(false);
+    setZoom(next);
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.delete(e.pointerId);
+    if (!gesture) return;
+
+    if (pointersRef.current.size > 0) {
+      // One finger lifted after a pinch: keep panning with the remaining one.
+      const remaining = Array.from(pointersRef.current.values())[0];
+      gesture.lastX = remaining.x;
+      gesture.lastY = remaining.y;
+      gesture.pinchStartDistance = null;
+      return;
+    }
+
+    if (gesture.moved) suppressClickRef.current = true;
+    const wasPinch = gesture.pinchStartScale !== zoomRef.current.scale && gesture.moved;
+    const canSwipe =
+      gesture.pointerType === "touch" &&
+      hasMultipleItems &&
+      zoomRef.current.scale <= 1 &&
+      !wasPinch;
+    if (canSwipe) {
+      const deltaX = e.clientX - gesture.startX;
+      const deltaY = e.clientY - gesture.startY;
+      const isHorizontalSwipe =
+        Math.abs(deltaX) > SWIPE_THRESHOLD && Math.abs(deltaX) > Math.abs(deltaY) * 1.4;
+      if (isHorizontalSwipe) {
+        if (deltaX > 0) onPrev();
+        else onNext();
+      }
+    }
+    gestureRef.current = null;
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isControl(e.target)) return;
+    if (zoomRef.current.scale > 1) {
+      resetZoom();
+    } else {
+      zoomAt(DOUBLE_TAP_ZOOM, e.clientX, e.clientY, true);
+    }
+  };
+
+  const imageTransition = animateZoom
+    ? "transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 500ms ease-out"
+    : "opacity 500ms ease-out";
+  const imageCursor = isZoomed ? (gestureRef.current?.moved ? "grabbing" : "grab") : "zoom-in";
+
   return (
     <div
-      className="fixed inset-0 z-50 flex touch-pan-y items-center justify-center bg-black/95"
+      ref={overlayRef}
+      className="fixed inset-0 z-50 flex touch-none select-none items-center justify-center overflow-hidden bg-black/95"
       onClick={(e) => {
+        if (suppressClickRef.current) {
+          suppressClickRef.current = false;
+          return;
+        }
         if (e.target === e.currentTarget) onClose();
       }}
+      onDoubleClick={handleDoubleClick}
       onKeyDown={(e) => {
         if (e.key === "Escape") onClose();
       }}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerEnd}
+      onPointerCancel={handlePointerEnd}
       role="dialog"
       aria-modal="true"
       aria-label="Image viewer"
       tabIndex={-1}
-      onTouchStart={(e) => {
-        const touch = e.touches[0];
-        touchStartRef.current = { x: touch.clientX, y: touch.clientY };
-      }}
-      onTouchEnd={(e) => {
-        const touch = e.changedTouches[0];
-        handleTouchEnd(touch.clientX, touch.clientY);
-      }}
     >
       <div className="absolute right-4 top-4 z-[60] flex items-center gap-2">
         <button
@@ -394,7 +647,21 @@ function ImageViewer({
         </>
       )}
 
-      <div className="relative z-[50] flex max-h-[90vh] max-w-[90vw] items-center justify-center min-h-[200px]">
+      {isZoomed && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            resetZoom();
+          }}
+          className="absolute bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-full border border-white/15 bg-black/45 px-3 py-1.5 font-date text-[11px] tracking-[0.08em] text-white/80 shadow-lg backdrop-blur-md transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+          aria-label="Reset zoom"
+        >
+          {Math.round(zoom.scale * 100)}%
+        </button>
+      )}
+
+      <div className="pointer-events-none relative z-[50] flex max-h-[90vh] max-w-[90vw] items-center justify-center min-h-[200px]">
         {imageLoading && (
           <div className="absolute inset-0 flex items-center justify-center">
             <LoadingDots variant="light" />
@@ -411,9 +678,16 @@ function ImageViewer({
           key={item.id}
           src={`/api/gallery/image?id=${encodeURIComponent(item.id)}`}
           alt={item.alt}
-          className={`max-h-[90vh] max-w-full w-auto object-contain transition-all duration-500 ease-out ${
-            imageLoading || imageError ? "opacity-0 scale-[0.98]" : "opacity-100 scale-100"
+          draggable={false}
+          className={`pointer-events-auto max-h-[90vh] max-w-full w-auto object-contain ${
+            imageLoading || imageError ? "opacity-0" : "opacity-100"
           }`}
+          style={{
+            transform: `translate3d(${zoom.x}px, ${zoom.y}px, 0) scale(${zoom.scale})`,
+            transition: imageTransition,
+            cursor: imageCursor,
+            willChange: isZoomed ? "transform" : undefined,
+          }}
           onLoad={markImageLoaded}
           onError={markImageFailed}
         />
@@ -444,23 +718,6 @@ export function Gallery({
   const [nextPageToken, setNextPageToken] = useState<string | null>(initialNextPageToken);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
-  const [supportsHover, setSupportsHover] = useState(false);
-
-  useEffect(() => {
-    const mediaQuery = window.matchMedia("(hover: hover) and (pointer: fine)");
-    const updateSupportsHover = () => setSupportsHover(mediaQuery.matches);
-
-    updateSupportsHover();
-    mediaQuery.addEventListener("change", updateSupportsHover);
-    return () => mediaQuery.removeEventListener("change", updateSupportsHover);
-  }, []);
-
-  useEffect(() => {
-    if (supportsHover) return;
-    setHoveredIndex(null);
-  }, [supportsHover]);
-
   useEffect(() => {
     if (initialItems.length > 0) return;
     fetch("/api/gallery")
@@ -547,6 +804,16 @@ export function Gallery({
     }
   };
 
+  const updateAspectRatio = (id: string, measured: number) => {
+    setItems((prev) => {
+      const index = prev.findIndex((item) => item.id === id);
+      if (index === -1 || !shouldUpdateAspectRatio(prev[index].aspectRatio, measured)) return prev;
+      const next = prev.slice();
+      next[index] = { ...prev[index], aspectRatio: Math.round(measured * 1000) / 1000 };
+      return next;
+    });
+  };
+
   const openViewer = (index: number) => {
     const item = items[index];
     if (!item) return;
@@ -559,26 +826,20 @@ export function Gallery({
       window.history.replaceState(null, "", "/#frames");
     }
   };
-  const goPrev = () =>
-    setViewerIndex((i) => {
-      if (i === null) return null;
-      const nextIndex = (i - 1 + items.length) % items.length;
-      const item = items[nextIndex];
-      if (item) {
-        window.history.replaceState({ photoId: item.id }, "", getPhotoPath(item.id));
-      }
-      return nextIndex;
-    });
-  const goNext = () =>
-    setViewerIndex((i) => {
-      if (i === null) return null;
-      const nextIndex = (i + 1) % items.length;
-      const item = items[nextIndex];
-      if (item) {
-        window.history.replaceState({ photoId: item.id }, "", getPhotoPath(item.id));
-      }
-      return nextIndex;
-    });
+  // Next.js patches history.replaceState to update its router, so it must not
+  // run inside a setState updater (React forbids updating another component
+  // mid-render). Compute the target index first, then update state and URL.
+  const stepViewer = (direction: 1 | -1) => {
+    if (viewerIndex === null || items.length === 0) return;
+    const nextIndex = (viewerIndex + direction + items.length) % items.length;
+    setViewerIndex(nextIndex);
+    const item = items[nextIndex];
+    if (item) {
+      window.history.replaceState({ photoId: item.id }, "", getPhotoPath(item.id));
+    }
+  };
+  const goPrev = () => stepViewer(-1);
+  const goNext = () => stepViewer(1);
 
   return (
     <section id="frames" className="w-full pb-16 sm:pb-24">
@@ -617,28 +878,20 @@ export function Gallery({
 
       {!loading && !error && (
         <>
-          <div className={`gallery-grid grid ${GRID_COLS} gap-0`}>
-            {items.map((item, index) => (
+          <MasonryGrid
+            className="gallery-grid"
+            items={items}
+            gutter={MASONRY_GUTTER}
+            renderItem={(item, index, rect) => (
               <GalleryCard
-                key={item.id}
                 item={item}
-                isDimmed={
-                  hoveredIndex !== null &&
-                  hoveredIndex !== index &&
-                  Math.abs(hoveredIndex - index) <= HOVER_EFFECT_RANGE
-                }
-                isHovered={hoveredIndex === index}
+                tileSize={rect ? Math.max(rect.w, rect.h) : undefined}
                 onClick={() => openViewer(index)}
-                onHoverEnd={() =>
-                  setHoveredIndex((current) => (current === index ? null : current))
-                }
-                onHoverStart={() => {
-                  if (supportsHover) setHoveredIndex(index);
-                }}
-                priority={index < 6}
+                onMeasure={(ratio) => updateAspectRatio(item.id, ratio)}
+                eager={index < 6}
               />
-            ))}
-          </div>
+            )}
+          />
           {nextPageToken && (
             <div className="mt-8 flex justify-center">
               <button

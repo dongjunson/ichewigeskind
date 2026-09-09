@@ -20,7 +20,7 @@
 ## 주요 기능
 
 - Google Drive 폴더 안의 이미지를 `createdTime desc` 순서로 불러와 갤러리에 표시한다.
-- 초기 페이지는 최근 30장을 서버에서 렌더링하고, 하단 `more` 버튼으로 다음 30장씩 추가 로딩한다.
+- 초기 페이지는 최근 60장을 서버에서 렌더링하고, 하단 `more` 버튼으로 다음 60장씩 추가 로딩한다.
 - 그리드 목록은 Google Drive `thumbnailLink`를 우선 사용하고, 라이트박스/공유 이미지는 `/api/gallery/image?id={fileId}` 서버 프록시로 원본을 제공한다.
 - 사진 클릭 시 `/photos/{googleDriveFileId}` 주소로 이동하며 라이트박스가 열린다.
 - `/photos/{id}` 주소로 직접 들어와도 해당 사진 메타데이터를 Drive에서 조회해 라이트박스를 연다.

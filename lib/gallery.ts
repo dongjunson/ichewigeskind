@@ -10,7 +10,7 @@ const SUPPORTED_IMAGE_TYPES = [
   "image/heic",
   "image/heif",
 ];
-const DRIVE_PAGE_SIZE = 30;
+const DRIVE_PAGE_SIZE = 60;
 const GALLERY_REVALIDATE_SECONDS = 60;
 
 export interface GalleryImage {
@@ -20,6 +20,14 @@ export interface GalleryImage {
   alt: string;
   title: string;
   createdTime?: string;
+  /** width / height after EXIF rotation; undefined when Drive has no metadata */
+  aspectRatio?: number;
+}
+
+export interface DriveImageMetadata {
+  width?: number;
+  height?: number;
+  rotation?: number;
 }
 
 interface DriveFile {
@@ -29,6 +37,7 @@ interface DriveFile {
   createdTime?: string;
   thumbnailLink?: string;
   parents?: string[];
+  imageMediaMetadata?: DriveImageMetadata;
 }
 
 interface DriveListPage {
@@ -45,6 +54,19 @@ function getThumbnailSrc(thumbnailLink?: string) {
   return thumbnailLink?.replace(/=s\d+$/, "=s640");
 }
 
+/**
+ * Drive reports the sensor dimensions plus the number of clockwise 90° turns
+ * needed to display the image upright, so odd rotations swap width and height.
+ */
+export function getImageAspectRatio(metadata?: DriveImageMetadata): number | undefined {
+  const width = metadata?.width;
+  const height = metadata?.height;
+  if (!width || !height || width <= 0 || height <= 0) return undefined;
+  const rotated = (metadata?.rotation ?? 0) % 2 === 1;
+  const ratio = rotated ? height / width : width / height;
+  return Number.isFinite(ratio) ? Math.round(ratio * 1000) / 1000 : undefined;
+}
+
 function toGalleryImage(file: DriveFile): GalleryImage {
   return {
     id: file.id,
@@ -53,6 +75,7 @@ function toGalleryImage(file: DriveFile): GalleryImage {
     alt: file.name.replace(/\.[^/.]+$/, ""),
     title: file.name.replace(/\.[^/.]+$/, ""),
     createdTime: file.createdTime,
+    aspectRatio: getImageAspectRatio(file.imageMediaMetadata),
   };
 }
 
@@ -86,7 +109,8 @@ async function fetchWithServiceAccount(
   const q = `'${folderId}' in parents and (${mimeQuery}) and trashed=false`;
   const res = await drive.files.list({
     q,
-    fields: "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink)",
+    fields:
+      "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink,imageMediaMetadata(width,height,rotation))",
     orderBy: "createdTime desc",
     pageSize: DRIVE_PAGE_SIZE,
     pageToken,
@@ -120,7 +144,8 @@ async function fetchWithApiKey(
   const params = new URLSearchParams({
     q,
     key: apiKey,
-    fields: "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink)",
+    fields:
+      "nextPageToken,files(id,name,mimeType,createdTime,thumbnailLink,imageMediaMetadata(width,height,rotation))",
     orderBy: "createdTime desc",
     pageSize: String(DRIVE_PAGE_SIZE),
     supportsAllDrives: "true",
@@ -213,7 +238,8 @@ async function fetchGalleryImageById(id: string): Promise<GalleryImage | null> {
     try {
       const res = await drive.files.get({
         fileId: id,
-        fields: "id,name,mimeType,createdTime,thumbnailLink,parents",
+        fields:
+          "id,name,mimeType,createdTime,thumbnailLink,parents,imageMediaMetadata(width,height,rotation)",
         supportsAllDrives: true,
       });
       file = res.data as DriveFile;
@@ -234,7 +260,8 @@ async function fetchGalleryImageById(id: string): Promise<GalleryImage | null> {
     }
     const params = new URLSearchParams({
       key: apiKey,
-      fields: "id,name,mimeType,createdTime,thumbnailLink,parents",
+      fields:
+        "id,name,mimeType,createdTime,thumbnailLink,parents,imageMediaMetadata(width,height,rotation)",
       supportsAllDrives: "true",
     });
     const res = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?${params}`, {
@@ -275,7 +302,7 @@ async function fetchGalleryImageById(id: string): Promise<GalleryImage | null> {
 
 export const getInitialGalleryPage = unstable_cache(
   () => fetchGalleryPage(),
-  ["gallery-images-initial-page-with-thumbnails-v3"],
+  ["gallery-images-initial-page-with-thumbnails-v4"],
   { revalidate: GALLERY_REVALIDATE_SECONDS }
 );
 
@@ -286,6 +313,6 @@ export async function getGalleryImages(): Promise<GalleryImage[]> {
 
 export const getGalleryImageById = unstable_cache(
   (id: string) => fetchGalleryImageById(id),
-  ["gallery-image-by-id-v1"],
+  ["gallery-image-by-id-v2"],
   { revalidate: GALLERY_REVALIDATE_SECONDS }
 );
