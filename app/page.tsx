@@ -2,7 +2,6 @@ import { unstable_cache } from "next/cache";
 import { Footer } from "@/components/footer";
 import { Gallery } from "@/components/gallery";
 import { Hero } from "@/components/hero";
-import { Marquee } from "@/components/marquee";
 import { SectionHashSync } from "@/components/section-hash";
 import { getInitialGalleryPage } from "@/lib/gallery";
 
@@ -26,7 +25,6 @@ export default async function Home() {
   return (
     <main>
       <Hero initialSrc={heroSrc} />
-      <Marquee />
       <Gallery initialItems={images} initialNextPageToken={nextPageToken} />
       <SectionHashSync ids={["frames"]} />
       <Footer />
